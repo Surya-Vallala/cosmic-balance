@@ -222,6 +222,58 @@ export function simplifyDebts(net: Record<Id, number>): Debt[] {
 }
 
 /**
+ * Simplified debts that stay put as people pay. The usual simplification
+ * (simplifyDebts) re-pairs everyone from scratch, so after Shivani pays Vinay
+ * what the app suggested, it could tell her to pay Vinay again, a different
+ * amount, and swap who pays whom elsewhere too.
+ *
+ * Here the group's history is replayed in date order. Expenses change the
+ * plan (it's worked out afresh, as before). A payment that matches a
+ * suggestion (the same two people, no more than suggested) just takes that
+ * much off it, and every other suggestion stays exactly as it was. Any other
+ * payment (to someone else, or more than suggested) works the plan out afresh
+ * too. So what a group shows today doesn't change; from now on, paying what
+ * the app suggests only ever removes or lowers that one line.
+ */
+export function stableDebts(expenses: Expense[], payments: Payment[]): Debt[] {
+  type Event = { at: string; kind: 0 | 1; id: string; e?: Expense; p?: Payment };
+  const events: Event[] = [
+    ...expenses.map((e): Event => ({ at: e.date, kind: 0, id: e.id, e })),
+    ...payments.map((p): Event => ({ at: p.date, kind: 1, id: p.id, p })),
+  ].sort((a, b) => (a.at < b.at ? -1 : a.at > b.at ? 1 : a.kind - b.kind || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)));
+  const net: Record<Id, number> = {};
+  const add = (id: Id, v: number) => {
+    net[id] = (net[id] ?? 0) + v;
+  };
+  let plan: Debt[] = [];
+  let stale = false; // expenses changed since the plan was made
+  for (const ev of events) {
+    if (ev.e) {
+      for (const [id, v] of Object.entries(ev.e.payers)) add(id, v);
+      for (const [id, v] of Object.entries(ev.e.shares)) add(id, -v);
+      stale = true;
+      continue;
+    }
+    const p = ev.p!;
+    if (stale) {
+      plan = simplifyDebts({ ...net });
+      stale = false;
+    }
+    add(p.from, p.baseAmount);
+    add(p.to, -p.baseAmount);
+    const i = plan.findIndex((d) => d.from === p.from && d.to === p.to && d.amount >= p.baseAmount);
+    if (i >= 0 && p.baseAmount > 0) {
+      const left = plan[i].amount - p.baseAmount;
+      plan = left > 0 ? plan.map((d, j) => (j === i ? { ...d, amount: left } : d)) : plan.filter((_, j) => j !== i);
+    } else {
+      plan = simplifyDebts({ ...net });
+    }
+  }
+  if (stale) plan = simplifyDebts({ ...net });
+  return plan.sort((x, y) => y.amount - x.amount || (x.from + x.to < y.from + y.to ? -1 : 1));
+}
+
+/**
  * Who owes whom for a single expense. Each person's share is owed to the
  * payers in proportion to what each of them paid. Shares are handed out one
  * person at a time against what each payer is still owed, so every payer gets
@@ -275,7 +327,7 @@ export function pairwiseDebts(expenses: Expense[], payments: Payment[]): Debt[] 
 /** Who should pay whom in a group (main currency), honouring the simplify setting. */
 export function groupDebts(group: Group, expenses: Expense[], payments: Payment[]): Debt[] {
   const l = groupLedger(group, expenses, payments);
-  return group.simplifyDebts ? simplifyDebts(netBalances(l.expenses, l.payments)) : pairwiseDebts(l.expenses, l.payments);
+  return group.simplifyDebts ? stableDebts(l.expenses, l.payments) : pairwiseDebts(l.expenses, l.payments);
 }
 
 /** Net balance per person in a group, in its main currency. */

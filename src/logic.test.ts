@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  stableDebts,
   allocate,
   outsideBalances,
   pairBalanceInGroup,
@@ -656,5 +657,123 @@ describe('leaving a group', () => {
 
   it('knows nothing about groups it can’t find', () => {
     expect(canLeaveGroup(state(group()), 'nope', 'u-me').ok).toBe(false);
+  });
+});
+
+describe('simplified debts stay put as people pay', () => {
+  // A seeded random trip: 11 people, 60 expenses, uneven shares.
+  function trip(seed: number) {
+    let s = seed;
+    const rnd = () => ((s = (s * 1103515245 + 12345) % 2147483648) / 2147483648);
+    const people = Array.from({ length: 11 }, (_, i) => `p${i}`);
+    const expenses: Expense[] = [];
+    for (let k = 0; k < 60; k++) {
+      const payer = people[Math.floor(rnd() * people.length)];
+      const sharers = people.filter(() => rnd() < 0.6);
+      if (!sharers.length) continue;
+      const amount = 1000 + Math.floor(rnd() * 500000);
+      const parts = allocate(amount, sharers.map(() => 1));
+      expenses.push({
+        id: `e${k}`,
+        groupId: 'g',
+        description: 'x',
+        currency: 'INR',
+        amount,
+        payers: { [payer]: amount },
+        splitType: 'equal',
+        participants: sharers,
+        inputs: {},
+        shares: Object.fromEntries(sharers.map((id, i) => [id, parts[i]])),
+        date: '2026-10-01T00:00:00.000Z',
+        createdAt: '',
+      });
+    }
+    return expenses;
+  }
+  const pay = (d: { from: string; to: string; amount: number }, n: number): Payment => ({
+    id: `pay${n}`,
+    groupId: 'g',
+    from: d.from,
+    to: d.to,
+    currency: 'INR',
+    amount: d.amount,
+    baseAmount: d.amount,
+    date: '2026-12-15T00:00:00.000Z',
+  });
+  const key = (d: { from: string; to: string; amount: number }) => `${d.from}>${d.to}:${d.amount}`;
+  const nets = (debts: { from: string; to: string; amount: number }[]) => {
+    const n: Record<string, number> = {};
+    for (const d of debts) {
+      n[d.from] = (n[d.from] ?? 0) - d.amount;
+      n[d.to] = (n[d.to] ?? 0) + d.amount;
+    }
+    return n;
+  };
+
+  it('paying a suggestion removes just that one, every time', () => {
+    for (const seed of [1, 7, 42, 2026]) {
+      const expenses = trip(seed);
+      const payments: Payment[] = [];
+      let debts = stableDebts(expenses, payments);
+      expect(debts.length).toBeLessThanOrEqual(10);
+      while (debts.length) {
+        // Pay them in a scrambled order, as people do.
+        const d = debts[(payments.length * 5) % debts.length];
+        payments.push(pay(d, payments.length));
+        const next = stableDebts(expenses, payments);
+        expect(next.map(key).sort()).toEqual(debts.filter((x) => x !== d).map(key).sort());
+        debts = next;
+      }
+    }
+  });
+
+  it('paying part of a suggestion lowers just that one', () => {
+    const expenses = trip(3);
+    const debts = stableDebts(expenses, []);
+    const d = debts[1];
+    const next = stableDebts(expenses, [pay({ ...d, amount: Math.floor(d.amount / 3) }, 0)]);
+    const changed = next.filter((x) => !debts.some((y) => key(y) === key(x)));
+    expect(changed).toEqual([{ ...d, amount: d.amount - Math.floor(d.amount / 3) }]);
+    expect(next).toHaveLength(debts.length);
+  });
+
+  it('always adds up to what everyone owes or is owed, whoever paid whom', () => {
+    const expenses = trip(11);
+    const payments = [
+      pay({ from: 'p1', to: 'p2', amount: 12345 }, 0),
+      pay({ from: 'p3', to: 'p0', amount: 500000 }, 1),
+      pay({ from: 'p0', to: 'p9', amount: 777 }, 2),
+    ];
+    const debts = stableDebts(expenses, payments);
+    const want = Object.fromEntries(Object.entries(netBalances(expenses, payments)).filter(([, v]) => v !== 0));
+    expect(nets(debts)).toEqual(want);
+    expect(debts.length).toBeLessThanOrEqual(10);
+    expect(debts.every((d) => d.amount > 0 && d.from !== d.to)).toBe(true);
+  });
+
+  it('shows today what it showed before (worked out afresh after expenses)', () => {
+    for (const seed of [2, 9]) {
+      const expenses = trip(seed);
+      expect(stableDebts(expenses, [])).toEqual(simplifyDebts(netBalances(expenses, [])).sort((x, y) => y.amount - x.amount || (x.from + x.to < y.from + y.to ? -1 : 1)));
+      // A payment that isn't a suggestion: afresh, as before.
+      const odd = [pay({ from: 'p1', to: 'p2', amount: 1 }, 0)];
+      expect(nets(stableDebts(expenses, odd))).toEqual(nets(simplifyDebts(netBalances(expenses, odd))));
+    }
+  });
+
+  it('a new expense after payments works the plan out afresh', () => {
+    const expenses = trip(4);
+    const first = stableDebts(expenses, []);
+    const payments = [pay(first[0], 0)];
+    const later: Expense = { ...expenses[0], id: 'late', date: '2026-12-20T00:00:00.000Z' };
+    const all = [...expenses, later];
+    const sorted = (l: { from: string; to: string; amount: number }[]) => l.map(key).sort();
+    expect(sorted(stableDebts(all, payments))).toEqual(sorted(simplifyDebts(netBalances(all, payments))));
+  });
+
+  it('is what a group with simplified debts shows', () => {
+    const expenses = trip(5);
+    const group: Group = { id: 'g', name: 'Trip', memberIds: Array.from({ length: 11 }, (_, i) => `p${i}`), simplifyDebts: true, createdAt: '', baseCurrency: 'INR', rates: {} };
+    expect(groupDebts(group, expenses, [])).toEqual(stableDebts(expenses, []));
   });
 });
